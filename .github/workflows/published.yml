@@ -1,0 +1,190 @@
+name: Published package regression
+
+# Runs the audited test suite of the immutable v0.1.0 tag against gouveatech/workers 0.1.0 as distributed by
+# Packagist (vendor/), never against the repository sources.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: v0.1.0
+  RELEASE_SHA: 3f75a787a4aae965db223cf3a926ef1934ab6cf5
+
+jobs:
+  published-suite:
+    name: Packagist 0.1.0 on PHP ${{ matrix.php }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        php: ['8.1', '8.2', '8.3', '8.4', '8.5']
+    steps:
+      - name: Check out the tests of the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v0.1.0
+          path: release
+          persist-credentials: false
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: ${{ matrix.os == 'windows-latest' && 'mbstring, pdo_sqlite' || 'mbstring, pdo_sqlite, pcntl, posix' }}
+          coverage: none
+      - name: Install gouveatech/workers 0.1.0 from Packagist
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir consumer
+          cp -R release/tests consumer/tests
+          cp release/phpunit.xml.dist release/phpunit.integration.xml.dist consumer/
+          cat > consumer/composer.json <<'JSON'
+          {
+            "name": "gouveatech/workers-published-regression",
+            "description": "Runs the v0.1.0 test suite against the package installed from Packagist.",
+            "license": "MIT",
+            "type": "project",
+            "require": {"gouveatech/workers": "0.1.0"},
+            "require-dev": {
+              "gouveatech/console": "^0.1.1",
+              "gouveatech/events": "^0.1.0",
+              "gouveatech/logging": "^0.1.0",
+              "gouveatech/multitenant": "^0.1.0",
+              "phpunit/phpunit": "^10.5",
+              "psr/event-dispatcher": "^1.0",
+              "psr/log": "^3.0"
+            },
+            "autoload-dev": {"psr-4": {"GouveaTech\\Workers\\Tests\\": "tests/"}},
+            "minimum-stability": "stable",
+            "prefer-stable": true,
+            "config": {"preferred-install": "dist", "allow-plugins": {}}
+          }
+          JSON
+          cd consumer
+          composer update --no-interaction --no-progress --prefer-dist
+          composer validate --strict
+          composer audit --locked
+      - name: Verify the installed package is the release tag, file by file
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C release rev-parse 'HEAD^{commit}')" = "$RELEASE_SHA"
+          cd consumer
+          php -r '$l = json_decode(file_get_contents("composer.lock"), true); foreach ($l["packages"] as $p) { if ($p["name"] === "gouveatech/workers") { echo $p["version"], " ", $p["source"]["reference"], " ", $p["dist"]["reference"], PHP_EOL; exit($p["version"] === "v0.1.0" && $p["source"]["reference"] === getenv("RELEASE_SHA") && $p["dist"]["reference"] === getenv("RELEASE_SHA") ? 0 : 1); } } exit(1);'
+          mkdir ../archive
+          git -C ../release archive --format=tar HEAD | tar -x -C ../archive
+          diff -r ../archive vendor/gouveatech/workers
+      - name: Run the release suite against the published package
+        shell: bash
+        run: cd consumer && vendor/bin/phpunit --configuration phpunit.xml.dist --fail-on-skipped
+      - name: Run it again with an authoritative classmap
+        shell: bash
+        run: cd consumer && composer dump-autoload --classmap-authoritative && vendor/bin/phpunit --configuration phpunit.xml.dist --fail-on-skipped
+
+  published-services:
+    name: Packagist 0.1.0 with real MySQL, PostgreSQL and Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: workers
+          MYSQL_USER: workers
+          MYSQL_PASSWORD: workers-test-password
+          MYSQL_ROOT_PASSWORD: root-test-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -proot-test-password"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: workers
+          POSTGRES_USER: workers
+          POSTGRES_PASSWORD: workers-test-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U workers -d workers"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      WORKERS_TEST_MYSQL_DSN: mysql:host=127.0.0.1;port=3306;dbname=workers;charset=utf8mb4
+      WORKERS_TEST_MYSQL_USER: workers
+      WORKERS_TEST_MYSQL_PASSWORD: workers-test-password
+      WORKERS_TEST_PGSQL_DSN: pgsql:host=127.0.0.1;port=5432;dbname=workers
+      WORKERS_TEST_PGSQL_USER: workers
+      WORKERS_TEST_PGSQL_PASSWORD: workers-test-password
+      WORKERS_TEST_REDIS_HOST: 127.0.0.1
+      WORKERS_TEST_REDIS_PORT: '6379'
+    steps:
+      - name: Check out the tests of the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v0.1.0
+          path: release
+          persist-credentials: false
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mbstring, pdo_mysql, pdo_sqlite, pdo_pgsql, redis, pcntl, posix
+          coverage: none
+      - name: Install gouveatech/workers 0.1.0 from Packagist
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir consumer
+          cp -R release/tests consumer/tests
+          cp release/phpunit.xml.dist release/phpunit.integration.xml.dist consumer/
+          cat > consumer/composer.json <<'JSON'
+          {
+            "name": "gouveatech/workers-published-regression",
+            "description": "Runs the v0.1.0 test suite against the package installed from Packagist.",
+            "license": "MIT",
+            "type": "project",
+            "require": {"gouveatech/workers": "0.1.0"},
+            "require-dev": {
+              "gouveatech/console": "^0.1.1",
+              "gouveatech/events": "^0.1.0",
+              "gouveatech/logging": "^0.1.0",
+              "gouveatech/multitenant": "^0.1.0",
+              "phpunit/phpunit": "^10.5",
+              "psr/event-dispatcher": "^1.0",
+              "psr/log": "^3.0"
+            },
+            "autoload-dev": {"psr-4": {"GouveaTech\\Workers\\Tests\\": "tests/"}},
+            "minimum-stability": "stable",
+            "prefer-stable": true,
+            "config": {"preferred-install": "dist", "allow-plugins": {}}
+          }
+          JSON
+          cd consumer
+          composer update --no-interaction --no-progress --prefer-dist
+          composer validate --strict
+          php -r '$l = json_decode(file_get_contents("composer.lock"), true); foreach ($l["packages"] as $p) { if ($p["name"] === "gouveatech/workers") { exit($p["source"]["reference"] === getenv("RELEASE_SHA") && $p["dist"]["reference"] === getenv("RELEASE_SHA") ? 0 : 1); } } exit(1);'
+          diff -r ../release/src vendor/gouveatech/workers/src
+      - name: Run the unit and real-process suite against the published package
+        run: cd consumer && vendor/bin/phpunit --configuration phpunit.xml.dist --fail-on-skipped
+      - name: Run the real-service suite against the published package
+        run: cd consumer && vendor/bin/phpunit --configuration phpunit.integration.xml.dist --fail-on-skipped
