@@ -72,11 +72,20 @@ final class Backend
         return $backend;
     }
 
+    /** @param array<string, string> $settings extra GTW_* settings for connections opened from now on */
+    public function with(array $settings): self
+    {
+        $copy = new self($this->name, $settings + $this->environment);
+        $copy->apply();
+
+        return $copy;
+    }
+
     /** Make EnvConnectionFactory in this process use the backend. */
     public function apply(): void
     {
         foreach (['GTW_DRIVER', 'GTW_SQLITE', 'GTW_PDO_DSN', 'GTW_PDO_USER', 'GTW_PDO_PASSWORD', 'GTW_PDO_PREFIX',
-            'GTW_REDIS_HOST', 'GTW_REDIS_PORT', 'GTW_REDIS_NAMESPACE', 'GTW_QUEUES'] as $variable) {
+            'GTW_REDIS_HOST', 'GTW_REDIS_PORT', 'GTW_REDIS_NAMESPACE', 'GTW_REDIS_MAX_RETRIES', 'GTW_QUEUES'] as $variable) {
             putenv($variable . '=' . ($this->environment[$variable] ?? ''));
         }
     }

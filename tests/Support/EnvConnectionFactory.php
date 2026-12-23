@@ -57,6 +57,12 @@ final class EnvConnectionFactory implements ConnectionFactoryInterface
         if ($redis->connect(self::env('GTW_REDIS_HOST', '127.0.0.1'), (int) self::env('GTW_REDIS_PORT', '6379'), 3.0) !== true) {
             throw new RuntimeException('Could not connect to Redis.');
         }
+        // phpredis reconnects on its own when it finds the socket closed before sending a command (OPT_MAX_RETRIES).
+        // GTW_REDIS_MAX_RETRIES=0 turns that off, so a server-side disconnect reaches the driver as a failure.
+        $retries = self::env('GTW_REDIS_MAX_RETRIES', '');
+        if ($retries !== '' && defined('Redis::OPT_MAX_RETRIES')) {
+            $redis->setOption((int) constant('Redis::OPT_MAX_RETRIES'), (int) $retries);
+        }
         $password = self::env('GTW_REDIS_PASSWORD', '');
         if ($password !== '') {
             self::redisCommand($redis, 'AUTH', $password);

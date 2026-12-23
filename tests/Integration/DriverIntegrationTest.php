@@ -166,6 +166,9 @@ final class DriverIntegrationTest extends TestCase
             return;
         }
         $backend = $this->backend($name);
+        if ($name === 'redis') {
+            $backend = $backend->with(['GTW_REDIS_MAX_RETRIES' => '0']); // see testPhpredisReconnectsTransparentlyByDefault
+        }
         $build = new WorkerBuilder();
         $factory = $backend->factory();
         $runs = [];
@@ -189,6 +192,37 @@ final class DriverIntegrationTest extends TestCase
         self::assertGreaterThanOrEqual(2, $factory->connects);
         self::assertSame(1, $result->stats->jobsCompleted);
         self::assertSame(StopReason::MAX_IDLE, $result->reason);
+    }
+
+    public function testPhpredisReconnectsTransparentlyByDefault(): void
+    {
+        if (!Backend::isConfigured('redis')) {
+            self::assertNotSame('1', getenv('WORKERS_REQUIRE_SERVICES'), 'Redis is mandatory in the integration run.');
+
+            return;
+        }
+        $backend = $this->backend('redis');
+        $build = new WorkerBuilder();
+        $factory = $backend->factory();
+        $runs = [];
+        $handlers = new MapHandlerResolver(['test.job' => new CallbackHandler(
+            static function (JobContext $context) use (&$runs, $factory, $backend): void {
+                $runs[] = $context->attempt();
+                if ($factory->lastConnection !== null) {
+                    $backend->cut($factory->lastConnection);
+                }
+            },
+        )]);
+        $factory->connect()->enqueue(Envelope::initial(new Message('test.job'), $build->time->now()));
+
+        $result = $build->build($factory, $handlers, new WorkerOptions(leaseSeconds: 5, maxIdleSeconds: 60))->run();
+
+        // With its default retries the client reopens the socket before the acknowledgement is sent, so the
+        // acknowledgement is applied once on the new socket and the worker sees no failure at all.
+        self::assertSame([1], $runs);
+        self::assertSame(1, $result->stats->jobsCompleted);
+        self::assertSame(0, $result->stats->uncertainOutcomes);
+        self::assertSame(0, $result->stats->connectionFailures);
     }
 
     #[DataProvider('backends')]

@@ -58,6 +58,8 @@ Outcomes of a round:
 
 Recorded observation about Queues 0.1.0: drivers wrap `PDOException` and Redis errors in `QueueDriverException` without the original exception or its SQLSTATE, by design, so no server text leaks. The worker therefore cannot distinguish a dropped connection from a permanent error; it treats every driver failure as infrastructure and relies on the bounded streak to surface permanent errors. This is a limitation of the information available, not a defect.
 
+Recorded observation about phpredis: by default the client reopens a socket it finds closed before sending a command (`Redis::OPT_MAX_RETRIES`). A server-side disconnect between two commands is then invisible to Queues and to the worker, and the next command (an acknowledgement, for example) is applied once on the new socket. The integration tests prove both behaviors: with the default client nothing fails; with `OPT_MAX_RETRIES` set to 0 the failure reaches the worker, which reconnects through the factory and lets the message come back through lease expiry. Configure your client in the connection factory.
+
 ## Queue selection
 
 `QueueSelectionInterface::nextRound()` returns every configured queue once, first choice first. The worker asks them in order and stops at the first that had work, so a busy first queue does not starve the others in `round-robin` and `weighted` order: the first choice rotates (round robin) or follows smooth weighted round robin (Nginx's algorithm: over any window of the weight sum, each queue is first exactly its weight). `priority` always asks in configured order: a constantly busy high queue delays lower queues by design.
