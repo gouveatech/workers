@@ -60,6 +60,7 @@ final class RunWorkerCommand implements CommandInterface
             new OptionDefinition('control-dir', ValueType::STRING, description: 'Control directory for state and stop requests.'),
             new OptionDefinition('supervisor-id', ValueType::STRING, description: 'Set by workers:supervise: stop when this supervisor disappears.'),
             new OptionDefinition('supervisor-timeout', ValueType::INTEGER, default: 30, description: 'Seconds without a supervisor heartbeat before stopping.'),
+            new OptionDefinition('supervisor-run-id', ValueType::STRING, description: 'Set by workers:supervise to identify the supervisor process generation.'),
             new OptionDefinition('not-before', ValueType::INTEGER, description: 'Set by workers:supervise: ignore stop requests older than this Unix time in milliseconds.'),
         ]));
     }
@@ -125,6 +126,10 @@ final class RunWorkerCommand implements CommandInterface
             return [];
         }
         $directory = ControlDirectory::open($path);
+        $runId = $input->option('supervisor-run-id');
+        if ($runId !== null && (!is_string($runId) || preg_match('/\A[a-f0-9]{32}\z/D', $runId) !== 1)) {
+            throw new InvalidWorkerConfigurationException('--supervisor-run-id is invalid.');
+        }
         $notBefore = $input->option('not-before');
         $notBefore = is_int($notBefore) ? $notBefore : Time::milliseconds((new SystemClock())->now());
         if ($notBefore < 0) {
@@ -137,7 +142,9 @@ final class RunWorkerCommand implements CommandInterface
             if ($timeout < 2 || $timeout > 3_600) {
                 throw new InvalidWorkerConfigurationException('--supervisor-timeout must be between 2 and 3600 seconds.');
             }
-            $token->addSource(new SupervisorHeartbeatStopSource($directory, $supervisorId, $timeout * 1000));
+            $token->addSource(new SupervisorHeartbeatStopSource($directory, $supervisorId, $timeout * 1000, runId: $runId));
+        } elseif ($runId !== null) {
+            throw new InvalidWorkerConfigurationException('--supervisor-run-id needs --supervisor-id.');
         }
 
         return [new ControlDirectoryObserver($directory, $queues, $this->mode->value)];

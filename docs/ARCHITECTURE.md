@@ -41,7 +41,7 @@ execute(mode, token)
     after a job: isolation guards, garbage collection, memory sample
 ```
 
-`QueueProcessor` is built over a `TrackingDriver` that wraps the driver from your factory. It records which operation failed first (reserve, acknowledge, renew, release, fail, recover) and rethrows; it changes nothing else.
+`QueueProcessor` is built over a `TrackingDriver` that wraps the driver from your factory. It records which operation failed first (reserve, acknowledge, renew, release, fail, recover) and rethrows that failure on any later call through the same driver for the current delivery. A new connection and wrapper are used after recovery.
 
 Outcomes of a round:
 
@@ -58,7 +58,7 @@ Outcomes of a round:
 
 Recorded observation about Queues 0.1.0: drivers wrap `PDOException` and Redis errors in `QueueDriverException` without the original exception or its SQLSTATE, by design, so no server text leaks. The worker therefore cannot distinguish a dropped connection from a permanent error; it treats every driver failure as infrastructure and relies on the bounded streak to surface permanent errors. This is a limitation of the information available, not a defect.
 
-Recorded observation about phpredis: by default the client reopens a socket it finds closed before sending a command (`Redis::OPT_MAX_RETRIES`). A server-side disconnect between two commands is then invisible to Queues and to the worker, and the next command (an acknowledgement, for example) is applied once on the new socket. The integration tests prove both behaviors: with the default client nothing fails; with `OPT_MAX_RETRIES` set to 0 the failure reaches the worker, which reconnects through the factory and lets the message come back through lease expiry. Configure your client in the connection factory.
+Client-level retries are outside the `TrackingDriver` boundary: Workers can stop later calls after a failure, but cannot prevent the client from replaying a command internally before it returns. For phpredis, set `Redis::OPT_MAX_RETRIES` to `0` for queue connections unless replay semantics for every queue script have been verified. The Redis integration test with retries disabled proves server disconnects reach the worker and uncertain jobs return through lease expiry; the default-reconnect test only proves recovery when the socket was closed before the acknowledgement command was sent. It does not claim safety when Redis applied a command but its reply was lost.
 
 ## Queue selection
 
@@ -75,21 +75,22 @@ Recorded observation: Queues does not order messages created within the same mil
 
 ## Control directory
 
-A private directory (refused when world-writable on POSIX) of small JSON files, version 1:
+A private directory (created mode 0700 and refused when group- or world-writable on POSIX) of small JSON files, version 1. On Windows, the directory inherits its NTFS ACL; provision it so only the service account can write there.
 
 | File | Written by | Content |
 |---|---|---|
 | `<worker-id>.state.json` | `ControlDirectoryObserver` | stats, state, pid, mode, queues, last event, stop reason, `updated_at_ms` |
-| `<id>.stop.json`, `_all.stop.json` | `workers:stop`, supervisor | `requested_at_ms` |
-| `<supervisor-id>.heartbeat.json` | supervisor, every second | pid, `at_ms` |
+| `<id>.stop.json`, `_all.stop.json` | `workers:stop`, supervisor | `requested_at_ms`, random `request_id` |
+| `<supervisor-id>.heartbeat.json` | supervisor, every second | pid, `at_ms`, process-generation `run_id` |
+| `<supervisor-id>.supervisor.lock` | supervisor process | persistent file locked with non-blocking OS `flock`; prevents concurrent runs with the same ID |
 
-Writes are atomic (temporary file + rename, with retries for Windows sharing violations). Reads accept at most 64 KiB, JSON depth 4 and version 1; anything else is ignored. IDs match `[a-z0-9][a-z0-9-]{0,62}`, so a file name cannot escape the directory.
+Writes are atomic (an exclusively created random temporary file + rename, with retries for Windows sharing violations). The configured directory rejects symbolic links and Windows junctions and is checked again before access; control-file reads reject symbolic links. Stop sources capture the identity of existing requests when they start, so a stale request cannot stop a new process even when both timestamps land in the same millisecond. Reads accept at most 64 KiB, JSON depth 4 and version 1; anything else is ignored. IDs match `[a-z0-9][a-z0-9-]{0,62}`, so a file name cannot escape the directory.
 
 ## Supervisor
 
-`Supervisor` keeps `processes` slots. Each launch appends to the configured command: `--worker-id=<supervisor>-<slot>-<6 hex>`, `--supervisor-id`, `--supervisor-timeout`, `--not-before=<launch ms>` and `--control-dir`. Exits 0 and 75 restart at once (0 after the base delay); other exits count as crashes inside a sliding `restartWindowSeconds` window and restart after exponential backoff with jitter. More than `maxRestarts` crashes in the window stops the pool with `restart_limit` (exit 70).
+`Supervisor` keeps `processes` slots. An OS lock permits only one active process for a supervisor ID and is released by process exit, including abrupt death. Every run also has a random generation ID in its heartbeat and child arguments: after a supervisor is restarted with the same ID, children from the earlier run see the generation mismatch and stop. Each launch appends to the configured command: `--worker-id=<supervisor>-<slot>-<16 hex>`, `--supervisor-id`, `--supervisor-run-id=<32 hex>`, `--supervisor-timeout`, `--not-before=<launch ms>` and `--control-dir`. Exits 0 and 75 restart at once (0 after the base delay); other exits count as crashes inside a sliding `restartWindowSeconds` window and restart after exponential backoff with jitter. More than `maxRestarts` crashes in the window stops the pool with `restart_limit` (exit 70).
 
-Coordinated stop: write `_all.stop.json`, send SIGTERM where possible (POSIX), wait up to `gracefulTimeoutSeconds`, terminate what is left (exit 1 when anything was terminated), remove the heartbeat. Launch uses `proc_open()` with an argument array and `bypass_shell`, standard input from the null device, and inherited or discarded output.
+Coordinated stop: write `_all.stop.json`, send SIGTERM where possible (POSIX), wait up to `gracefulTimeoutSeconds`, terminate what is left (exit 1 when anything was terminated), remove the heartbeat. Shutdown attempts each child even if another stop-file write fails. Launch uses `proc_open()` with an argument array and `bypass_shell`, standard input from the null device, and inherited or discarded output.
 
 ## Signals
 

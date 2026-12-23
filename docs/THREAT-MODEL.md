@@ -29,10 +29,11 @@
 | Context leaking between jobs | Core JOB scope and tenant scope per job (Queues middlewares); `CoreScopeGuard` and `TenantScopeGuard` stop the worker (exit 70) instead of running the next job in a dirty context. |
 | Secrets in logs | Events carry IDs, counters, queue names, operation names and exception class names only. No exception messages (which may embed DSNs or SQL), payloads, metadata or lease tokens. Proven by tests with synthetic secrets. |
 | Shell injection through process arguments | `proc_open()` with an argument array and `bypass_shell`; each argument limited to 4096 bytes, no NUL, at most 256; environment names validated. Worker IDs, queue names and option values are validated before use. |
-| Path traversal in the control directory | IDs match `[a-z0-9][a-z0-9-]{0,62}`; file names are built from validated IDs only. |
-| Tampered control files | Size (64 KiB), JSON depth (4) and version checked; invalid files are ignored. A world-writable directory is refused on POSIX. A local user who can write the directory can still ask workers to stop: protect it with file permissions. |
-| A stale stop request stops a new process | Requests older than the process's `--not-before` time are ignored. |
-| Orphaned workers after supervisor death | Heartbeat timeout stops them with `supervisor_lost`. |
+| Path traversal or directory redirection in the control directory | IDs match `[a-z0-9][a-z0-9-]{0,62}`; file names are built from validated IDs only. The directory rejects symbolic links and Windows junctions, and checks again before access. |
+| Tampered control files | Size (64 KiB), JSON depth (4) and version checked; invalid files are ignored. New POSIX control directories use mode 0700 and group/world-writable directories are refused. Windows inherits the directory NTFS ACL, which must remain restricted to the service account. A local user who can write the directory can still ask workers to stop. |
+| A stale stop request stops a new process | Each stop request has a random ID. A stop source captures existing request IDs at startup and ignores them, even if a fresh and stale request share the same millisecond timestamp. |
+| Orphaned workers after supervisor death or same-ID restart | Heartbeat timeout stops children when the heartbeat disappears; a per-run generation token also stops old children if a new supervisor starts with the same ID. |
+| Two supervisors use the same ID | A persistent lock file with non-blocking OS `flock` allows only one live supervisor per ID and control directory. |
 | Permanent errors hidden by retries | Reconnection is bounded and the streak resets only after a successful operation; the worker exits 69. |
 | Resource exhaustion | Job, lifetime, memory, idle and consecutive-failure limits; idle backoff instead of busy polling. |
 

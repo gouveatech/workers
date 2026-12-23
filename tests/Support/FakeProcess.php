@@ -11,6 +11,7 @@ final class FakeProcess implements ProcessHandleInterface
     public ?int $exitCode = null;
     public int $stopSignals = 0;
     public bool $killed = false;
+    public bool $failKill = false;
 
     /** @param list<string> $command */
     public function __construct(
@@ -47,6 +48,9 @@ final class FakeProcess implements ProcessHandleInterface
 
     public function kill(): void
     {
+        if ($this->failKill) {
+            throw new \RuntimeException('synthetic termination failure');
+        }
         $this->killed = true;
         $this->exitCode ??= 137;
     }

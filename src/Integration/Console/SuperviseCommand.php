@@ -18,6 +18,7 @@ use GouveaTech\Workers\Contract\SupervisorObserverInterface;
 use GouveaTech\Workers\Control\ControlDirectory;
 use GouveaTech\Workers\Exception\ControlDirectoryException;
 use GouveaTech\Workers\Exception\InvalidWorkerConfigurationException;
+use GouveaTech\Workers\Exception\SupervisorAlreadyRunningException;
 use GouveaTech\Workers\Exception\WorkerException;
 use GouveaTech\Workers\Runtime\WorkerRuntime;
 use GouveaTech\Workers\Signal\NativeSignalHandler;
@@ -99,6 +100,10 @@ final class SuperviseCommand implements CommandInterface
         }
         try {
             $result = (new Supervisor($options, $directory, $this->launcher, $this->runtime, $this->observers))->run($token);
+        } catch (ControlDirectoryException|SupervisorAlreadyRunningException $failure) {
+            $output->writeLine($failure->getMessage(), OutputChannel::STDERR);
+
+            return SupervisorExitCode::SOFTWARE->value;
         } finally {
             $signals->uninstall();
         }

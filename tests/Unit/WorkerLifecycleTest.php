@@ -6,6 +6,7 @@ namespace GouveaTech\Workers\Tests\Unit;
 
 use GouveaTech\Queues\JobContext;
 use GouveaTech\Queues\Message;
+use GouveaTech\Queues\Contract\ClockInterface;
 use GouveaTech\Queues\Retry\ExponentialRetryPolicy;
 use GouveaTech\Workers\Contract\WorkerObserverInterface;
 use GouveaTech\Workers\Event\WorkerEvent;
@@ -17,6 +18,10 @@ use GouveaTech\Workers\Tests\Support\MapHandlerResolver;
 use GouveaTech\Workers\Tests\Support\SqliteQueue;
 use GouveaTech\Workers\Tests\Support\WorkerBuilder;
 use GouveaTech\Workers\Tests\Support\WorkerSlot;
+use GouveaTech\Workers\Tests\Support\FakeResources;
+use GouveaTech\Workers\Tests\Support\FakeTime;
+use GouveaTech\Workers\Runtime\WorkerRuntime;
+use GouveaTech\Workers\Worker;
 use GouveaTech\Workers\WorkerExitCode;
 use GouveaTech\Workers\WorkerMode;
 use GouveaTech\Workers\WorkerOptions;
@@ -355,6 +360,42 @@ final class WorkerLifecycleTest extends TestCase
 
         self::assertSame(['This worker is already running.'], $nested);
         self::assertSame(1, $result->stats->jobsCompleted);
+    }
+
+    public function testAnInitializationFailureStillClosesTheWorkerAndAllowsAnotherRun(): void
+    {
+        $time = new FakeTime();
+        $clock = new class($time) implements ClockInterface {
+            public bool $fail = true;
+
+            public function __construct(private readonly FakeTime $time)
+            {
+            }
+
+            public function now(): \DateTimeImmutable
+            {
+                if ($this->fail) {
+                    $this->fail = false;
+                    throw new RuntimeException('synthetic clock failure');
+                }
+
+                return $this->time->now();
+            }
+        };
+        $worker = new Worker(
+            new SqliteQueue(),
+            new MapHandlerResolver([]),
+            runtime: new WorkerRuntime($clock, $time, $time, new FakeResources()),
+            workerId: 'init-failure',
+        );
+
+        $failed = $worker->runOnce();
+
+        self::assertSame(StopReason::UNEXPECTED_FAILURE, $failed->reason);
+        self::assertSame(1, $failed->stats->unexpectedFailures);
+        self::assertSame(RuntimeException::class, $failed->stats->lastErrorType);
+        self::assertSame(WorkerState::STOPPED, $worker->state());
+        self::assertSame(StopReason::QUEUES_EMPTY, $worker->runOnce()->reason, 'the same worker can be started again');
     }
 
     public function testStatisticsTrackDurationsAndTheWorkerCanRunAgainWithFreshCounters(): void

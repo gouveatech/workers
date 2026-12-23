@@ -68,6 +68,7 @@ Delivery is **at least once**, never exactly once:
 
 - A message is acknowledged only by the worker that still owns its lease. When the lease was lost (it expired and another worker recovered it), the acknowledgement is refused by Queues and the worker counts `leases_lost`; it never acknowledges a message it does not own.
 - A failure during acknowledge, release, fail or renew is an **uncertain outcome**: the change may or may not have been applied. The worker does not retry it. It reconnects and the message comes back through lease expiry, so it may be handled again.
+- After a driver call fails, the worker blocks all later writes through that driver for the current delivery, including an acknowledgement or retry write that `QueueProcessor` might otherwise attempt after a handler catches a renewal error. A Redis client can still retry internally inside its own call; for phpredis, configure `Redis::OPT_MAX_RETRIES` to `0` on queue connections unless the application's tested failure semantics allow command replay.
 - A worker killed mid-job (crash, `kill -9`, power loss) leaves its message leased; another worker handles it again after the lease expires.
 
 Handlers must therefore make their external effects safe to repeat. An idempotency key on enqueue avoids duplicate messages; it does not make a handler's effects idempotent.
@@ -113,6 +114,8 @@ Signals: on POSIX with `ext-pcntl`, `PcntlSignalHandler` handles SIGTERM, SIGINT
 - any other exit is a crash, restarted after exponential backoff; more than `--max-restarts` crashes within `--restart-window` seconds stop the pool (exit 70);
 - a stop request (signal, Ctrl+C or `workers:stop`) is forwarded to every worker, which gets `--graceful-timeout` seconds before it is terminated;
 - the supervisor writes a heartbeat every second; workers stop on their own (`supervisor_lost`) when it is missing or older than `--heartbeat-timeout`, for example after the supervisor was killed.
+- an OS file lock permits one live supervisor per supervisor ID in a control directory; a process-generation token makes old children stop when that ID is reused, and worker IDs include 64 random bits to make accidental reuse unlikely.
+- POSIX control directories are created with mode 0700 and reject group/world write access. Windows uses the inherited NTFS ACL, so keep the directory writable only by the service account.
 
 It is a local supervisor for one host, not a distributed orchestrator. In production, run it (or plain `workers:run` processes) under the system's service manager; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#operations).
 

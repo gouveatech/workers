@@ -12,6 +12,7 @@ use GouveaTech\Workers\StopToken;
 use GouveaTech\Workers\Supervisor\ProcessSpecification;
 use GouveaTech\Workers\Supervisor\Supervisor;
 use GouveaTech\Workers\Supervisor\SupervisorExitCode;
+use GouveaTech\Workers\Supervisor\SupervisorLock;
 use GouveaTech\Workers\Supervisor\SupervisorOptions;
 use GouveaTech\Workers\Supervisor\SupervisorResult;
 use GouveaTech\Workers\Supervisor\SupervisorStopReason;
@@ -55,9 +56,12 @@ final class SupervisorTest extends TestCase
         self::assertSame(0, $result->forcedKills);
         self::assertCount(3, $launcher->processes);
         foreach ($launcher->processes as $index => $process) {
-            self::assertMatchesRegularExpression('/\Apool-' . ($index + 1) . '-[a-f0-9]{6}\z/', $process->workerId);
+            self::assertMatchesRegularExpression('/\Apool-' . ($index + 1) . '-[a-f0-9]{16}\z/', $process->workerId);
             self::assertSame(['php', 'worker.php', 'workers:run'], array_slice($process->command, 0, 3));
             self::assertContains('--supervisor-id=pool', $process->command);
+            $runIds = array_values(array_filter($process->command, static fn (string $argument): bool => str_starts_with($argument, '--supervisor-run-id=')));
+            self::assertCount(1, $runIds);
+            self::assertMatchesRegularExpression('/\A--supervisor-run-id=[a-f0-9]{32}\z/', $runIds[0]);
             self::assertContains('--supervisor-timeout=30', $process->command);
             self::assertContains('--control-dir=' . $this->directory->path(), $process->command);
             self::assertSame(1, $process->stopSignals, 'SIGTERM is sent as well as the stop request');
@@ -144,6 +148,27 @@ final class SupervisorTest extends TestCase
         self::assertContains('supervisor.process_killed', $this->observer->supervisorTypes());
     }
 
+    public function testAFailedTerminationIsNotReportedAsAForcedKill(): void
+    {
+        $launcher = $this->launcher(static fn (): array => ['graceful' => false]);
+        $this->time->onSleep = function (int $tick, StopToken $token) use ($launcher): void {
+            if ($tick === 1) {
+                $launcher->processes[0]->failKill = true;
+                $this->directory->requestStop(null, $this->time->now());
+            }
+            $launcher->tick();
+        };
+        $runtime = new WorkerRuntime($this->time, $this->time, $this->time, new FakeResources(), new FixedJitter());
+
+        $result = (new Supervisor(new SupervisorOptions($this->spec(), gracefulTimeoutSeconds: 1, pollMilliseconds: 100),
+            $this->directory, $launcher, $runtime, [$this->observer]))->run();
+
+        self::assertSame(SupervisorStopReason::UNEXPECTED_FAILURE, $result->reason);
+        self::assertSame(0, $result->forcedKills);
+        self::assertNotContains('supervisor.process_killed', $this->observer->supervisorTypes());
+        self::assertSame(\RuntimeException::class, $result->lastErrorType);
+    }
+
     public function testLaunchFailuresAreCrashesWithBackoff(): void
     {
         $launcher = $this->launcher(static fn (): array => []);
@@ -161,6 +186,25 @@ final class SupervisorTest extends TestCase
         self::assertSame(\GouveaTech\Workers\Exception\ProcessLaunchException::class, $result->lastErrorType);
     }
 
+    public function testAStopRequestDuringRestartBackoffDoesNotLaunchAnotherChild(): void
+    {
+        $launcher = $this->launcher(static fn (): array => []);
+        $launcher->failLaunches = 1;
+        $this->time->onSleep = function (int $tick, StopToken $token): void {
+            $this->directory->requestStop(null, $this->time->now());
+        };
+        $runtime = new WorkerRuntime($this->time, $this->time, $this->time, new FakeResources(), new FixedJitter());
+
+        $result = (new Supervisor(new SupervisorOptions($this->spec(), restartBaseMilliseconds: 1_000),
+            $this->directory, $launcher, $runtime))->run();
+
+        self::assertSame(SupervisorStopReason::STOP_REQUESTED, $result->reason);
+        self::assertSame(1, $result->launchFailures);
+        self::assertSame(0, $result->launches);
+        self::assertSame([], $launcher->processes);
+        self::assertCount(1, $this->time->sleeps, 'shutdown interrupts the backoff at the next cooperative check');
+    }
+
     public function testStopRequestsOlderThanTheSupervisorAreIgnored(): void
     {
         $this->directory->requestStop(null, $this->time->now()->modify('-1 minute'));
@@ -173,6 +217,52 @@ final class SupervisorTest extends TestCase
 
         self::assertSame(SupervisorStopReason::STOP_REQUESTED, $result->reason);
         self::assertGreaterThanOrEqual(1_000, array_sum($this->time->sleeps), 'it ran until the new request');
+    }
+
+    public function testReusingASupervisorInstanceStartsWithANewHeartbeat(): void
+    {
+        $launcher = $this->launcher(static fn (): array => []);
+        $options = new SupervisorOptions($this->spec(), supervisorId: 'pool', pollMilliseconds: 100);
+        $runtime = new WorkerRuntime($this->time, $this->time, $this->time, new FakeResources(), new FixedJitter());
+        $supervisor = new Supervisor($options, $this->directory, $launcher, $runtime, [$this->observer]);
+        $run = 0;
+        $heartbeatDuringSecondRun = null;
+        $this->time->onSleep = function (int $tick, StopToken $token) use (&$run, &$heartbeatDuringSecondRun, $launcher): void {
+            $run++;
+            if ($run === 1 || $run === 3) {
+                if ($run === 3) {
+                    $heartbeatDuringSecondRun = $this->directory->heartbeatAt('pool');
+                }
+                $this->directory->requestStop(null, $this->time->now());
+            }
+            $launcher->tick();
+            if ($tick > 100) {
+                throw new \RuntimeException('The supervisor did not stop.');
+            }
+        };
+
+        $firstReason = $supervisor->run()->reason;
+        $secondReason = $supervisor->run()->reason;
+        self::assertSame(SupervisorStopReason::STOP_REQUESTED, $firstReason);
+        self::assertSame(SupervisorStopReason::STOP_REQUESTED, $secondReason);
+        self::assertNotNull($heartbeatDuringSecondRun, 'a reused instance must not suppress its first heartbeat');
+    }
+
+    public function testTheSameSupervisorIdCannotAcquireTwoConcurrentRuns(): void
+    {
+        $first = SupervisorLock::acquire($this->directory, 'pool');
+        try {
+            SupervisorLock::acquire($this->directory, 'pool');
+            self::fail('A second supervisor with the same ID acquired the lock.');
+        } catch (\GouveaTech\Workers\Exception\SupervisorAlreadyRunningException) {
+            self::addToAssertionCount(1);
+        } finally {
+            $first->release();
+        }
+
+        $released = SupervisorLock::acquire($this->directory, 'pool');
+        $released->release();
+        self::assertInstanceOf(SupervisorLock::class, $released, 'the lock can be acquired after the first run releases it');
     }
 
     public function testOptionsAndProcessSpecificationsRejectUnsafeValues(): void

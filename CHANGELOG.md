@@ -4,6 +4,9 @@
 
 Candidate under independent audit; not tagged or published.
 
+- Audit hardening: a failed driver operation poisons that driver for the current delivery so handler-level renewal errors cannot be followed by another completion write.
+- Audit hardening: supervisor IDs use an OS lock, each run has a distinct heartbeat generation, and stop requests carry identities so old requests cannot be confused with new ones.
+- Audit hardening: control directories are private by default on POSIX, symbolic links and Windows junctions are refused (including after replacement), and concurrent control-file writes use exclusively created random temporary files.
 - Added `Worker` with continuous, single-job and drain modes over the public Queues 0.1.0 contracts, without reimplementing them.
 - Added queue selection by priority, round robin and smooth weighted round robin; idle exponential backoff with jitter; no busy polling.
 - Added connection recovery through explicit connection factories, bounded exponential backoff with jitter, uncertain-outcome tracking without retries, and lease-ownership accounting.

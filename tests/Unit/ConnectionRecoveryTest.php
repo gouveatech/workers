@@ -8,6 +8,7 @@ use GouveaTech\Queues\Contract\QueueDriverInterface;
 use GouveaTech\Queues\Exception\QueueDriverException;
 use GouveaTech\Queues\JobContext;
 use GouveaTech\Queues\Message;
+use GouveaTech\Queues\Retry\ExponentialRetryPolicy;
 use GouveaTech\Workers\Event\WorkerEvent;
 use GouveaTech\Workers\Lease\LeaseHeartbeat;
 use GouveaTech\Workers\StopReason;
@@ -60,7 +61,8 @@ final class ConnectionRecoveryTest extends TestCase
             $first->failNext('acknowledge', 1, true);
         });
         $runs = [];
-        $queue->push(new Message('test.job'), $build->time->now());
+        $message = new Message('test.job');
+        $queue->push($message, $build->time->now());
 
         $result = $build->build($queue, $this->handlers($runs), new WorkerOptions(leaseSeconds: 5, reconnectBaseMilliseconds: 50))->drain();
 
@@ -68,6 +70,128 @@ final class ConnectionRecoveryTest extends TestCase
         self::assertSame(1, $result->stats->uncertainOutcomes);
         self::assertSame(0, $queue->total(), 'the write had been applied: nothing to deliver again');
         self::assertSame(StopReason::QUEUES_EMPTY, $result->reason);
+    }
+
+    public function testAHandlerCannotCauseAnotherDriverWriteAfterAnUncertainRenewal(): void
+    {
+        $queue = new SqliteQueue();
+        $build = new WorkerBuilder();
+        $drivers = $this->faulty($queue, static function (FaultyDriver $first): void {
+            $first->failNext('renew', 1, true);
+        });
+        $runs = [];
+        $handlers = new MapHandlerResolver(['test.job' => new CallbackHandler(
+            static function (JobContext $context) use (&$runs): void {
+                $runs[] = $context->attempt();
+                if ($context->attempt() === 1) {
+                    try {
+                        $context->renewLease(5);
+                    } catch (QueueDriverException) {
+                        // A handler may catch the transport error and return. The pending acknowledgement must
+                        // still be blocked because the connection's last operation has an uncertain outcome.
+                    }
+                }
+            },
+        )]);
+        $queue->push(new Message('test.job'), $build->time->now());
+
+        $result = $build->build($queue, $handlers, new WorkerOptions(leaseSeconds: 5, maxJobs: 2, maxIdleSeconds: 60,
+            reconnectBaseMilliseconds: 50, idleMaxMilliseconds: 1_000))->run();
+
+        self::assertSame([1, 2], $runs, 'the message returns only after the applied lease expires');
+        self::assertSame(1, $this->first($drivers)->calls['renew']);
+        self::assertSame(0, $this->first($drivers)->calls['acknowledge'] ?? 0, 'no acknowledgement follows the uncertain renewal');
+        self::assertSame(1, $result->stats->uncertainOutcomes);
+        self::assertSame('renew', $this->event($build->observer->events, 'worker.outcome_uncertain')->operation);
+        self::assertSame(1, $result->stats->jobsCompleted);
+        self::assertSame(0, $queue->total());
+    }
+
+    public function testAReleaseThatAppliedBeforeTheConnectionBrokeIsNotRepeated(): void
+    {
+        $queue = new SqliteQueue();
+        $build = new WorkerBuilder();
+        $drivers = $this->faulty($queue, static function (FaultyDriver $first): void {
+            $first->failNext('release', 1, true);
+        });
+        $runs = [];
+        $handlers = new MapHandlerResolver(['test.job' => new CallbackHandler(
+            static function (JobContext $context) use (&$runs): void {
+                $runs[] = $context->attempt();
+                if ($context->attempt() === 1) {
+                    throw new RuntimeException('retry after synthetic failure');
+                }
+            },
+        )]);
+        $message = new Message('test.job');
+        $queue->push($message, $build->time->now());
+
+        $result = $build->build($queue, $handlers, new WorkerOptions(maxJobs: 2, maxIdleSeconds: 60,
+            reconnectBaseMilliseconds: 50, idleMaxMilliseconds: 1_000))->run();
+
+        self::assertSame([1, 2], $runs);
+        self::assertSame(1, $this->first($drivers)->calls['release']);
+        self::assertSame(1, $result->stats->uncertainOutcomes);
+        self::assertSame(1, $result->stats->jobsCompleted);
+        self::assertSame(0, $queue->total());
+    }
+
+    public function testADeadLetterWriteThatAppliedBeforeTheConnectionBrokeIsNotRepeated(): void
+    {
+        $queue = new SqliteQueue();
+        $build = new WorkerBuilder();
+        $drivers = $this->faulty($queue, static function (FaultyDriver $first): void {
+            $first->failNext('fail', 1, true);
+        });
+        $runs = [];
+        $handlers = new MapHandlerResolver(['test.job' => new CallbackHandler(
+            static function (JobContext $context) use (&$runs): void {
+                $runs[] = $context->attempt();
+                throw new RuntimeException('permanent synthetic failure');
+            },
+        )]);
+        $message = new Message('test.job');
+        $queue->push($message, $build->time->now());
+
+        $result = $build->build($queue, $handlers, new WorkerOptions(reconnectBaseMilliseconds: 50),
+            new ExponentialRetryPolicy(1, 0, 0, 0.0))->drain();
+
+        self::assertSame([1], $runs);
+        self::assertSame(1, $this->first($drivers)->calls['fail']);
+        self::assertSame(1, $result->stats->uncertainOutcomes);
+        self::assertSame('fail', $this->event($build->observer->events, 'worker.outcome_uncertain')->operation);
+        self::assertSame(['status' => 'failed', 'attempt' => 1], $queue->row($message->id));
+    }
+
+    public function testADeadLetterWriteThatFailedBeforeApplyingReturnsThroughLeaseRecovery(): void
+    {
+        $queue = new SqliteQueue();
+        $build = new WorkerBuilder();
+        $drivers = $this->faulty($queue, static function (FaultyDriver $first): void {
+            $first->failNext('fail');
+        });
+        $build->time->onSleep = static function (int $count, StopToken $token) use ($build): void {
+            if ($count === 1) {
+                $build->time->advance(5_000);
+            }
+        };
+        $runs = [];
+        $handlers = new MapHandlerResolver(['test.job' => new CallbackHandler(
+            static function (JobContext $context) use (&$runs): void {
+                $runs[] = $context->attempt();
+                throw new RuntimeException('synthetic failure before dead-letter');
+            },
+        )]);
+        $message = new Message('test.job');
+        $queue->push($message, $build->time->now());
+
+        $result = $build->build($queue, $handlers, new WorkerOptions(leaseSeconds: 5, reconnectBaseMilliseconds: 50,
+            idleMaxMilliseconds: 1_000), new ExponentialRetryPolicy(2, 0, 0, 0.0))->drain();
+
+        self::assertSame([1, 2], $runs, 'the first failure remains leased until recovery; the next attempt dead-letters it');
+        self::assertSame(1, $this->first($drivers)->calls['fail']);
+        self::assertSame(1, $result->stats->uncertainOutcomes);
+        self::assertSame(['status' => 'failed', 'attempt' => 2], $queue->row($message->id));
     }
 
     public function testARetryWriteThatFailedLeavesTheMessageToLeaseRecovery(): void

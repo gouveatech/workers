@@ -28,10 +28,14 @@ final class SupervisorHeartbeatStopSource implements StopSourceInterface
         private readonly int $timeoutMilliseconds,
         private readonly ClockInterface $wallClock = new SystemClock(),
         private readonly MonotonicClockInterface $clock = new HrtimeClock(),
+        private readonly ?string $runId = null,
     ) {
         WorkerId::assertValid($supervisorId);
         if ($timeoutMilliseconds < 1_000 || $timeoutMilliseconds > 3_600_000) {
             throw new \InvalidArgumentException('The supervisor heartbeat timeout must be between 1 second and 1 hour.');
+        }
+        if ($runId !== null && preg_match('/\A[a-f0-9]{32}\z/D', $runId) !== 1) {
+            throw new \InvalidArgumentException('The supervisor run ID is invalid.');
         }
     }
 
@@ -43,7 +47,8 @@ final class SupervisorHeartbeatStopSource implements StopSourceInterface
         }
         $this->lastCheck = $now;
         $heartbeat = $this->directory->heartbeatAt($this->supervisorId);
-        if ($heartbeat === null || Time::milliseconds($this->wallClock->now()) - $heartbeat > $this->timeoutMilliseconds) {
+        if ($heartbeat === null || ($this->runId !== null && $this->directory->heartbeatRunId($this->supervisorId) !== $this->runId)
+            || Time::milliseconds($this->wallClock->now()) - $heartbeat > $this->timeoutMilliseconds) {
             return StopReason::SUPERVISOR_LOST;
         }
 

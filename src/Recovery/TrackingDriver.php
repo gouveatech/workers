@@ -24,6 +24,7 @@ use Throwable;
 final class TrackingDriver implements QueueDriverInterface
 {
     private ?DriverFailure $failure = null;
+    private ?Throwable $operationFailure = null;
 
     public function __construct(private readonly QueueDriverInterface $driver)
     {
@@ -37,6 +38,7 @@ final class TrackingDriver implements QueueDriverInterface
     public function reset(): void
     {
         $this->failure = null;
+        $this->operationFailure = null;
     }
 
     public function mode(): DriverMode
@@ -113,12 +115,20 @@ final class TrackingDriver implements QueueDriverInterface
      */
     private function track(DriverOperation $name, \Closure $operation): mixed
     {
+        // QueueProcessor may catch an exception thrown by JobContext::renewLease() as a handler failure and
+        // then attempt release/fail, or the handler may catch it and return so QueueProcessor attempts ack.
+        // Once a driver call is uncertain, no later call on this connection may mutate the same delivery.
+        if ($this->operationFailure !== null) {
+            throw $this->operationFailure;
+        }
         try {
             return $operation();
         } catch (LeaseOwnershipException $lost) {
+            $this->operationFailure = $lost;
             throw $lost;
         } catch (Throwable $failure) {
             $this->failure ??= new DriverFailure($name, Diagnostics::typeOf($failure));
+            $this->operationFailure = $failure;
             throw $failure;
         }
     }

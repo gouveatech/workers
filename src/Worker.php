@@ -162,33 +162,55 @@ final class Worker
             throw new WorkerException('This worker is already running.');
         }
         $this->running = true;
-        $token ??= new StopToken();
-        $this->resetCounters();
-        $this->lastErrorType = null;
-        $this->driverFailureStreak = 0;
-        $this->startedAt = $this->runtime->clock->now();
-        $this->startedMonotonic = $this->runtime->monotonic->milliseconds();
-        $this->state = WorkerState::STARTING;
-        $this->emit(WorkerEventType::STARTED);
+        $reason = StopReason::UNEXPECTED_FAILURE;
         try {
-            $reason = $this->loop($mode, $token);
-        } catch (Throwable $failure) {
-            $this->lastErrorType = Diagnostics::typeOf($failure);
-            $reason = StopReason::UNEXPECTED_FAILURE;
+            $token ??= new StopToken();
+            $this->resetCounters();
+            $this->lastErrorType = null;
+            $this->driverFailureStreak = 0;
+            $this->startedAt = null;
+            $this->startedMonotonic = 0;
+            $this->state = WorkerState::STARTING;
+            try {
+                $this->startedAt = $this->runtime->clock->now();
+                $this->startedMonotonic = $this->runtime->monotonic->milliseconds();
+                $this->emit(WorkerEventType::STARTED);
+                $reason = $this->loop($mode, $token);
+            } catch (Throwable $failure) {
+                $this->lastErrorType = Diagnostics::typeOf($failure);
+                $this->counters['unexpected']++;
+                $reason = StopReason::UNEXPECTED_FAILURE;
+            }
+            $this->state = WorkerState::STOPPING;
+            $this->emit(WorkerEventType::STOPPING, reason: $reason);
+            $this->disconnect();
+            $this->state = WorkerState::STOPPED;
+            $this->emit(WorkerEventType::STOPPED, reason: $reason);
+        } finally {
+            $this->disconnect();
+            $this->state = WorkerState::STOPPED;
+            $this->running = false;
         }
-        $this->state = WorkerState::STOPPING;
-        $this->emit(WorkerEventType::STOPPING, reason: $reason);
-        $this->disconnect();
-        $this->state = WorkerState::STOPPED;
-        $this->emit(WorkerEventType::STOPPED, reason: $reason);
-        $this->running = false;
 
         return new WorkerResult($mode, $reason, $this->stats());
     }
 
     public function stats(): WorkerStats
     {
-        $uptime = $this->startedAt === null ? 0 : max(0, $this->runtime->monotonic->milliseconds() - $this->startedMonotonic);
+        $uptime = 0;
+        $memory = 0;
+        $peakMemory = 0;
+        try {
+            $uptime = $this->startedAt === null ? 0 : max(0, $this->runtime->monotonic->milliseconds() - $this->startedMonotonic);
+        } catch (Throwable $failure) {
+            $this->lastErrorType ??= Diagnostics::typeOf($failure);
+        }
+        try {
+            $memory = $this->runtime->resources->memoryUsage();
+            $peakMemory = $this->runtime->resources->peakMemoryUsage();
+        } catch (Throwable $failure) {
+            $this->lastErrorType ??= Diagnostics::typeOf($failure);
+        }
         $c = $this->counters;
 
         return new WorkerStats(
@@ -211,8 +233,8 @@ final class Worker
             $c['idle_ms'],
             $c['last_job_ms'],
             $c['longest_job_ms'],
-            $this->runtime->resources->memoryUsage(),
-            $this->runtime->resources->peakMemoryUsage(),
+            $memory,
+            $peakMemory,
             $this->lastErrorType,
         );
     }
@@ -497,18 +519,25 @@ final class Worker
         if ($this->observers === []) {
             return;
         }
-        $event = new WorkerEvent(
-            $type,
-            $this->runtime->clock->now(),
-            $this->stats(),
-            $queue,
-            $messageId,
-            $attempt,
-            $durationMilliseconds,
-            $errorType,
-            $operation,
-            $reason,
-        );
+        try {
+            $event = new WorkerEvent(
+                $type,
+                $this->runtime->clock->now(),
+                $this->stats(),
+                $queue,
+                $messageId,
+                $attempt,
+                $durationMilliseconds,
+                $errorType,
+                $operation,
+                $reason,
+            );
+        } catch (Throwable $failure) {
+            $this->counters['observer_failures']++;
+            $this->lastErrorType ??= Diagnostics::typeOf($failure);
+
+            return;
+        }
         foreach ($this->observers as $observer) {
             try {
                 $observer->onWorkerEvent($event);

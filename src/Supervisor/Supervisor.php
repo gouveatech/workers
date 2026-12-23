@@ -53,6 +53,7 @@ final class Supervisor
     private array $counters = [];
     private ?string $lastErrorType = null;
     private ?int $lastHeartbeat = null;
+    private ?string $runId = null;
     private bool $running = false;
 
     /** @param iterable<mixed> $observers SupervisorObserverInterface instances */
@@ -85,38 +86,52 @@ final class Supervisor
         if ($this->running) {
             throw new WorkerException('This supervisor is already running.');
         }
+        $lock = SupervisorLock::acquire($this->directory, $this->options->supervisorId);
         $this->running = true;
-        $token ??= new StopToken();
-        $token->addSource(new ControlDirectoryStopSource(
-            $this->directory,
-            $this->options->supervisorId,
-            Time::milliseconds($this->runtime->clock->now()),
-            $this->options->pollMilliseconds,
-            $this->runtime->monotonic,
-        ));
+        $this->lastHeartbeat = null;
+        $this->runId = null;
+        $this->lastErrorType = null;
         $this->counters = array_fill_keys(
             ['launches', 'restarts', 'crashes', 'launch_failures', 'graceful_stops', 'forced_kills', 'observer_failures'],
             0,
         );
         $this->crashTimes = [];
         $this->slots = [];
-        $now = $this->runtime->monotonic->milliseconds();
-        for ($slot = 1; $slot <= $this->options->processes; $slot++) {
-            $this->slots[$slot] = new SupervisedSlot($slot, $now);
-        }
-        $this->emit(SupervisorEventType::STARTED);
+        $reason = SupervisorStopReason::UNEXPECTED_FAILURE;
         try {
-            $reason = $this->supervise($token);
-        } catch (Throwable $failure) {
-            $this->lastErrorType = Diagnostics::typeOf($failure);
-            $reason = SupervisorStopReason::UNEXPECTED_FAILURE;
-        }
-        try {
+            try {
+                $this->runId = bin2hex(random_bytes(16));
+                $token ??= new StopToken();
+                $token->addSource(new ControlDirectoryStopSource(
+                    $this->directory,
+                    $this->options->supervisorId,
+                    Time::milliseconds($this->runtime->clock->now()),
+                    $this->options->pollMilliseconds,
+                    $this->runtime->monotonic,
+                ));
+                $now = $this->runtime->monotonic->milliseconds();
+                for ($slot = 1; $slot <= $this->options->processes; $slot++) {
+                    $this->slots[$slot] = new SupervisedSlot($slot, $now);
+                }
+                $this->emit(SupervisorEventType::STARTED);
+                $reason = $this->supervise($token);
+            } catch (Throwable $failure) {
+                $this->lastErrorType = Diagnostics::typeOf($failure);
+                $reason = SupervisorStopReason::UNEXPECTED_FAILURE;
+            }
             $this->emit(SupervisorEventType::STOPPING, reason: $reason->value);
-            $this->stopAll();
-            $this->directory->removeHeartbeat($this->options->supervisorId);
+            if (!$this->stopAll()) {
+                $reason = SupervisorStopReason::UNEXPECTED_FAILURE;
+            }
+            try {
+                $this->directory->removeHeartbeat($this->options->supervisorId);
+            } catch (Throwable $failure) {
+                $this->lastErrorType = Diagnostics::typeOf($failure);
+                $reason = SupervisorStopReason::UNEXPECTED_FAILURE;
+            }
         } finally {
             $this->running = false;
+            $lock->release();
         }
         $this->emit(SupervisorEventType::STOPPED, reason: $reason->value);
 
@@ -201,12 +216,13 @@ final class Supervisor
 
     private function launch(SupervisedSlot $slot, int $now): bool
     {
-        $workerId = $this->options->supervisorId . '-' . $slot->number . '-' . bin2hex(random_bytes(3));
+        $workerId = $this->options->supervisorId . '-' . $slot->number . '-' . bin2hex(random_bytes(8));
         $notBefore = Time::milliseconds($this->runtime->clock->now());
         $specification = $this->options->worker->withArguments([
             '--worker-id=' . $workerId,
             '--supervisor-id=' . $this->options->supervisorId,
             '--supervisor-timeout=' . $this->options->heartbeatTimeoutSeconds,
+            '--supervisor-run-id=' . ($this->runId ?? ''),
             '--not-before=' . $notBefore,
             '--control-dir=' . $this->directory->path(),
         ]);
@@ -238,66 +254,159 @@ final class Supervisor
     }
 
     /** Ask every child to stop, wait up to the graceful timeout, then terminate the rest. */
-    private function stopAll(): void
+    private function stopAll(): bool
     {
-        $requestedAt = $this->runtime->clock->now();
+        $complete = true;
+        try {
+            $requestedAt = $this->runtime->clock->now();
+        } catch (Throwable $failure) {
+            $this->rememberFailure($failure);
+            $requestedAt = new \DateTimeImmutable();
+            $complete = false;
+        }
         $pending = [];
         foreach ($this->slots as $slot) {
             $handle = $slot->handle;
             if ($handle === null || $slot->workerId === null) {
                 continue;
             }
-            if (!$handle->isRunning()) {
-                $this->finish($slot, $handle);
-                continue;
+            try {
+                if (!$handle->isRunning()) {
+                    $complete = $this->finish($slot, $handle) && $complete;
+                    continue;
+                }
+            } catch (Throwable $failure) {
+                $this->rememberFailure($failure);
+                $complete = false;
             }
-            $this->directory->requestStop($slot->workerId, $requestedAt);
-            $handle->signalStop();
+            try {
+                $this->directory->requestStop($slot->workerId, $requestedAt);
+            } catch (Throwable $failure) {
+                $this->rememberFailure($failure);
+                $complete = false;
+            }
+            try {
+                $handle->signalStop();
+            } catch (Throwable $failure) {
+                $this->rememberFailure($failure);
+                $complete = false;
+            }
             $pending[$slot->number] = $slot;
         }
-        $deadline = $this->runtime->monotonic->milliseconds() + $this->options->gracefulTimeoutSeconds * 1000;
+        try {
+            $deadline = $this->runtime->monotonic->milliseconds() + $this->options->gracefulTimeoutSeconds * 1000;
+        } catch (Throwable $failure) {
+            $this->rememberFailure($failure);
+            $deadline = PHP_INT_MIN;
+            $complete = false;
+        }
         $wait = new StopToken();
         while ($pending !== []) {
             foreach ($pending as $number => $slot) {
                 $handle = $slot->handle;
-                if ($handle === null || !$handle->isRunning()) {
+                try {
+                    $running = $handle !== null && $handle->isRunning();
+                } catch (Throwable $failure) {
+                    $this->rememberFailure($failure);
+                    $complete = false;
+                    continue;
+                }
+                if (!$running) {
                     $this->counters['graceful_stops']++;
                     if ($handle !== null) {
-                        $this->finish($slot, $handle);
+                        $complete = $this->finish($slot, $handle) && $complete;
                     }
                     unset($pending[$number]);
                 }
             }
-            if ($pending === [] || $this->runtime->monotonic->milliseconds() >= $deadline) {
+            try {
+                $expired = $this->runtime->monotonic->milliseconds() >= $deadline;
+            } catch (Throwable $failure) {
+                $this->rememberFailure($failure);
+                $complete = false;
                 break;
             }
-            $this->heartbeat();
-            $this->runtime->sleeper->sleep(min(100, $this->options->pollMilliseconds), $wait);
+            if ($pending === [] || $expired) {
+                break;
+            }
+            try {
+                $this->heartbeat();
+                $this->runtime->sleeper->sleep(min(100, $this->options->pollMilliseconds), $wait);
+            } catch (Throwable $failure) {
+                $this->rememberFailure($failure);
+                $complete = false;
+                break;
+            }
         }
         foreach ($pending as $slot) {
             $handle = $slot->handle;
             if ($handle === null) {
                 continue;
             }
-            $handle->kill();
-            $this->counters['forced_kills']++;
-            $this->emit(SupervisorEventType::PROCESS_KILLED, slot: $slot->number, workerId: $slot->workerId, pid: $handle->pid());
-            for ($attempt = 0; $attempt < 100 && $handle->isRunning(); $attempt++) {
-                $this->runtime->sleeper->sleep(50, $wait);
+            try {
+                $handle->kill();
+            } catch (Throwable $failure) {
+                $this->rememberFailure($failure);
+                $complete = false;
             }
-            $this->finish($slot, $handle);
+            for ($attempt = 0; $attempt < 100; $attempt++) {
+                try {
+                    if (!$handle->isRunning()) {
+                        break;
+                    }
+                    $this->runtime->sleeper->sleep(50, $wait);
+                } catch (Throwable $failure) {
+                    $this->rememberFailure($failure);
+                    $complete = false;
+                    break;
+                }
+            }
+            try {
+                if (!$handle->isRunning()) {
+                    $this->counters['forced_kills']++;
+                    $this->emit(SupervisorEventType::PROCESS_KILLED, slot: $slot->number, workerId: $slot->workerId,
+                        pid: $handle->pid());
+                } else {
+                    $this->lastErrorType ??= WorkerException::class;
+                    $complete = false;
+                }
+            } catch (Throwable $failure) {
+                $this->rememberFailure($failure);
+                $complete = false;
+            }
+            $complete = $this->finish($slot, $handle) && $complete;
         }
+
+        return $complete;
     }
 
-    private function finish(SupervisedSlot $slot, ProcessHandleInterface $handle): void
+    private function finish(SupervisedSlot $slot, ProcessHandleInterface $handle): bool
     {
+        $complete = true;
         $workerId = $slot->workerId;
-        $this->emit(SupervisorEventType::PROCESS_EXITED, slot: $slot->number, workerId: $workerId, pid: $handle->pid(),
-            exitCode: $handle->exitCode());
+        try {
+            $this->emit(SupervisorEventType::PROCESS_EXITED, slot: $slot->number, workerId: $workerId, pid: $handle->pid(),
+                exitCode: $handle->exitCode());
+        } catch (Throwable $failure) {
+            $this->rememberFailure($failure);
+            $complete = false;
+        }
         if ($workerId !== null) {
-            $this->directory->clearStopRequest($workerId);
+            try {
+                $this->directory->clearStopRequest($workerId);
+            } catch (Throwable $failure) {
+                $this->rememberFailure($failure);
+                $complete = false;
+            }
         }
         $slot->vacate(PHP_INT_MAX, $slot->crashes);
+
+        return $complete;
+    }
+
+    private function rememberFailure(Throwable $failure): void
+    {
+        $this->lastErrorType = Diagnostics::typeOf($failure);
     }
 
     private function heartbeat(): void
@@ -306,9 +415,9 @@ final class Supervisor
         if ($this->lastHeartbeat !== null && $now - $this->lastHeartbeat < self::HEARTBEAT_INTERVAL_MS) {
             return;
         }
-        $this->lastHeartbeat = $now;
         $pid = getmypid();
-        $this->directory->writeHeartbeat($this->options->supervisorId, $pid === false ? 0 : $pid, $this->runtime->clock->now());
+        $this->directory->writeHeartbeat($this->options->supervisorId, $pid === false ? 0 : $pid, $this->runtime->clock->now(), $this->runId);
+        $this->lastHeartbeat = $now;
     }
 
     private function emit(
@@ -324,8 +433,15 @@ final class Supervisor
         if ($this->observers === []) {
             return;
         }
-        $event = new SupervisorEvent($type, $this->options->supervisorId, $this->runtime->clock->now(), $slot, $workerId, $pid,
-            $exitCode, $delayMilliseconds, $reason, $errorType);
+        try {
+            $event = new SupervisorEvent($type, $this->options->supervisorId, $this->runtime->clock->now(), $slot, $workerId, $pid,
+                $exitCode, $delayMilliseconds, $reason, $errorType);
+        } catch (Throwable $failure) {
+            $this->lastErrorType = Diagnostics::typeOf($failure);
+            $this->counters['observer_failures']++;
+
+            return;
+        }
         foreach ($this->observers as $observer) {
             try {
                 $observer->onSupervisorEvent($event);

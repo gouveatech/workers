@@ -43,6 +43,58 @@ final class SupervisorProcessTest extends ProcessTestCase
         self::assertNull(ControlDirectory::open($this->control)->heartbeatAt('pool'), 'The heartbeat is removed on exit.');
     }
 
+    public function testTwoRealSupervisorsCannotRunConcurrentlyWithTheSameId(): void
+    {
+        $directory = ControlDirectory::open($this->control);
+        $arguments = ['workers:supervise', '--supervisor-id=exclusive', '--control-dir=' . $this->control,
+            '--heartbeat-timeout=2', '--idle-max=200'];
+        $first = $this->start($arguments);
+        Processes::waitUntil(static fn (): bool => $directory->heartbeatAt('exclusive') !== null, 20, 'the first supervisor heartbeat');
+
+        $second = $this->start($arguments);
+        self::assertSame(SupervisorExitCode::SOFTWARE->value, Processes::waitForExit($second['handle'], 20), $this->describe($second));
+        self::assertStringContainsString('already running', Processes::read($second['err']) . Processes::read($second['out']));
+        self::assertTrue($first['handle']->isRunning(), 'the rejected process must not disturb the active supervisor');
+
+        $stop = $this->start(['workers:stop', '--control-dir=' . $this->control]);
+        self::assertSame(0, Processes::waitForExit($stop['handle'], 20), $this->describe($stop));
+        self::assertSame(SupervisorExitCode::STOPPED->value, Processes::waitForExit($first['handle'], 30), $this->describe($first));
+    }
+
+    public function testOldChildrenStopWhenTheSupervisorRestartsWithTheSameId(): void
+    {
+        $directory = ControlDirectory::open($this->control);
+        $arguments = ['workers:supervise', '--supervisor-id=reused', '--control-dir=' . $this->control,
+            '--heartbeat-timeout=2', '--idle-max=200'];
+        $first = $this->start($arguments);
+        Processes::waitUntil(static fn (): bool => count($directory->states()) === 1
+            && $directory->heartbeatRunId('reused') !== null, 20, 'the first generation and its child');
+        $oldRunId = $directory->heartbeatRunId('reused');
+        $oldWorkerId = $directory->states()[0]['worker_id'] ?? null;
+        self::assertIsString($oldRunId);
+        self::assertIsString($oldWorkerId);
+
+        $first['handle']->kill();
+        Processes::waitForExit($first['handle'], 10);
+        $second = $this->start($arguments);
+        Processes::waitUntil(static fn (): bool => $directory->heartbeatRunId('reused') !== null
+            && $directory->heartbeatRunId('reused') !== $oldRunId, 20, 'the restarted supervisor generation');
+        Processes::waitUntil(static function () use ($directory, $oldWorkerId): bool {
+            foreach ($directory->states() as $state) {
+                if (($state['worker_id'] ?? null) === $oldWorkerId) {
+                    return ($state['state'] ?? null) === 'stopped' && ($state['stop_reason'] ?? null) === 'supervisor_lost';
+                }
+            }
+
+            return false;
+        }, 20, 'old children to stop after the generation changes');
+        self::assertTrue($second['handle']->isRunning(), 'the new supervisor remains active');
+
+        $stop = $this->start(['workers:stop', '--control-dir=' . $this->control]);
+        self::assertSame(0, Processes::waitForExit($stop['handle'], 20), $this->describe($stop));
+        self::assertSame(SupervisorExitCode::STOPPED->value, Processes::waitForExit($second['handle'], 30), $this->describe($second));
+    }
+
     public function testRealChildrenThatKeepCrashingHitTheRestartLimit(): void
     {
         $options = new SupervisorOptions(

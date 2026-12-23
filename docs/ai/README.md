@@ -6,7 +6,7 @@ Read [../ARCHITECTURE.md](../ARCHITECTURE.md) and [../THREAT-MODEL.md](../THREAT
 
 1. Workers consumes Queues through `QueueProcessor`, `QueueDriverInterface`, `JobContext` and the retry policy. Do not duplicate reservation, lease, retry or dead-letter logic.
 2. A message is acknowledged only by its lease owner; `LeaseOwnershipException` is counted, never retried.
-3. Ack, release, fail and renew failures are uncertain: reconnect, never repeat them.
+3. Ack, release, fail and renew failures are uncertain: stop using that driver for the delivery, reconnect, and never repeat the failed or a later completion write on that connection. Client-internal retries are outside Workers; configure phpredis command retries to zero unless replay safety is proven.
 4. The streak of connection failures resets only after a successful driver operation, so permanent errors surface (exit 69).
 5. No automatic lease renewal while a handler runs; renewal is cooperative (`LeaseHeartbeat`).
 6. Limits are checked between jobs; nothing interrupts a handler except the supervisor timeout or a second signal.

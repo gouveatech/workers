@@ -12,11 +12,15 @@ use GouveaTech\Workers\Control\SupervisorHeartbeatStopSource;
 use GouveaTech\Workers\Exception\ControlDirectoryException;
 use GouveaTech\Workers\Exception\InvalidWorkerConfigurationException;
 use GouveaTech\Workers\Internal\Time;
+use GouveaTech\Workers\Supervisor\NativeProcessLauncher;
+use GouveaTech\Workers\Supervisor\ProcessOutput;
+use GouveaTech\Workers\Supervisor\ProcessSpecification;
 use GouveaTech\Workers\StopReason;
 use GouveaTech\Workers\StopToken;
 use GouveaTech\Workers\Tests\Support\CallbackHandler;
 use GouveaTech\Workers\Tests\Support\FakeTime;
 use GouveaTech\Workers\Tests\Support\MapHandlerResolver;
+use GouveaTech\Workers\Tests\Support\Processes;
 use GouveaTech\Workers\Tests\Support\SqliteQueue;
 use GouveaTech\Workers\Tests\Support\TempDirectory;
 use GouveaTech\Workers\Tests\Support\WorkerBuilder;
@@ -37,6 +41,20 @@ final class ControlDirectoryTest extends TestCase
         }
         $created = TempDirectory::create('gtw-parent') . DIRECTORY_SEPARATOR . 'nested' . DIRECTORY_SEPARATOR . 'control';
         self::assertDirectoryExists(ControlDirectory::open($created)->path());
+    }
+
+    public function testNewControlDirectoriesArePrivateToTheCurrentPosixUser(): void
+    {
+        $directory = ControlDirectory::open(TempDirectory::create('gtw-private') . DIRECTORY_SEPARATOR . 'control');
+        self::assertDirectoryExists($directory->path());
+        if (DIRECTORY_SEPARATOR !== '/') {
+            self::assertTrue(is_writable($directory->path()), 'Windows uses the inherited NTFS ACL for access control.');
+            return;
+        }
+        $permissions = fileperms($directory->path());
+
+        self::assertIsInt($permissions);
+        self::assertSame(0, $permissions & 0o077, 'new control directories must not grant group or other access');
     }
 
     public function testFileNamesOnlyEverComeFromValidatedIds(): void
@@ -83,6 +101,94 @@ final class ControlDirectoryTest extends TestCase
         self::assertSame(['worker-1'], array_map(static fn (array $state): mixed => $state['worker_id'], $directory->states()));
     }
 
+    public function testSymbolicLinksAreNotFollowedForDirectoriesOrControlFiles(): void
+    {
+        $root = TempDirectory::create('gtw-links');
+        $target = ControlDirectory::open($root . DIRECTORY_SEPARATOR . 'target');
+        $directoryLink = $root . DIRECTORY_SEPARATOR . 'control-link';
+        if (!@symlink($target->path(), $directoryLink)) {
+            self::addToAssertionCount(1);
+
+            return;
+        }
+        try {
+            new ControlDirectory($directoryLink);
+            self::fail('A symbolic link to the control directory was accepted.');
+        } catch (ControlDirectoryException) {
+            self::addToAssertionCount(1);
+        }
+
+        $outside = $root . DIRECTORY_SEPARATOR . 'outside.json';
+        file_put_contents($outside, '{"untouched":true}');
+        $fileLink = $target->path() . DIRECTORY_SEPARATOR . 'worker-1.state.json';
+        if (!@symlink($outside, $fileLink)) {
+            self::addToAssertionCount(1);
+
+            return;
+        }
+        self::assertNull($target->readState('worker-1'), 'a linked state file is ignored');
+        try {
+            $target->writeState('worker-1', ['state' => 'stopped']);
+            self::fail('A symbolic link to an outside file was overwritten.');
+        } catch (ControlDirectoryException) {
+            self::addToAssertionCount(1);
+        }
+        self::assertSame('{"untouched":true}', file_get_contents($outside));
+    }
+
+    public function testWindowsJunctionsAreRejectedEvenAfterAControlDirectoryWasOpened(): void
+    {
+        if (DIRECTORY_SEPARATOR !== '\\') {
+            self::addToAssertionCount(1);
+
+            return;
+        }
+
+        $root = TempDirectory::create('gtw-junction');
+        $guardedPath = $root . DIRECTORY_SEPARATOR . 'guarded';
+        $heldPath = $root . DIRECTORY_SEPARATOR . 'held';
+        $targetPath = $root . DIRECTORY_SEPARATOR . 'target';
+        mkdir($guardedPath);
+        mkdir($targetPath);
+        file_put_contents($targetPath . DIRECTORY_SEPARATOR . 'marker.txt', 'target-preserved');
+        $directory = new ControlDirectory($guardedPath);
+        self::assertTrue(rename($guardedPath, $heldPath));
+
+        try {
+            self::createWindowsJunction($guardedPath, $targetPath);
+            try {
+                new ControlDirectory($guardedPath);
+                self::fail('A Windows junction was accepted as a control directory.');
+            } catch (ControlDirectoryException) {
+                self::addToAssertionCount(1);
+            }
+            try {
+                $directory->writeState('worker-7', ['state' => 'stopped']);
+                self::fail('An opened control directory followed a later junction replacement.');
+            } catch (ControlDirectoryException) {
+                self::addToAssertionCount(1);
+            }
+
+            self::assertFileExists($targetPath . DIRECTORY_SEPARATOR . 'marker.txt');
+            self::assertFileDoesNotExist($targetPath . DIRECTORY_SEPARATOR . 'worker-7.state.json');
+        } finally {
+            self::assertTrue(rmdir($guardedPath), 'remove the test junction itself, leaving its target intact');
+            self::assertTrue(rename($heldPath, $guardedPath));
+        }
+    }
+
+    private static function createWindowsJunction(string $junction, string $target): void
+    {
+        $quote = static fn (string $value): string => "'" . str_replace("'", "''", $value) . "'";
+        $command = [
+            'powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+            'New-Item -ItemType Junction -Path ' . $quote($junction) . ' -Target ' . $quote($target) . ' | Out-Null',
+        ];
+        $process = (new NativeProcessLauncher())->launch(new ProcessSpecification($command, output: ProcessOutput::DISCARD));
+        Processes::waitUntil(static fn (): bool => !$process->isRunning(), 10, 'Windows junction creation');
+        self::assertSame(0, $process->exitCode(), 'PowerShell should create the junction fixture');
+    }
+
     public function testStopRequestsArePerWorkerOrGlobalAndStaleOnesAreIgnored(): void
     {
         $directory = new ControlDirectory(TempDirectory::create('gtw-control'));
@@ -104,6 +210,19 @@ final class ControlDirectoryTest extends TestCase
         self::assertNull($source->check());
         $directory->requestStop(null, $time->now()->modify('+1 second'));
         self::assertSame(StopReason::STOP_REQUESTED, $source->check(), 'a request for every worker');
+    }
+
+    public function testAStaleRequestWithTheSameMillisecondTimestampIsStillIgnored(): void
+    {
+        $directory = new ControlDirectory(TempDirectory::create('gtw-control'));
+        $time = new FakeTime();
+        $directory->requestStop('worker-1', $time->now());
+        $source = new ControlDirectoryStopSource($directory, 'worker-1', Time::milliseconds($time->now()), 0, $time);
+
+        self::assertNull($source->check(), 'request identity disambiguates timestamps rounded to the same millisecond');
+        $directory->requestStop('worker-1', $time->now());
+
+        self::assertSame(StopReason::STOP_REQUESTED, $source->check(), 'a later request has a distinct random identity');
     }
 
     public function testPollingIsThrottled(): void
@@ -137,6 +256,22 @@ final class ControlDirectoryTest extends TestCase
         $directory->removeHeartbeat('pool');
         $time->advance(1_000);
         self::assertSame(StopReason::SUPERVISOR_LOST, $source->check());
+    }
+
+    public function testAWorkerRejectsAHeartbeatFromANewSupervisorGeneration(): void
+    {
+        $directory = new ControlDirectory(TempDirectory::create('gtw-control'));
+        $time = new FakeTime();
+        $oldRun = str_repeat('a', 32);
+        $newRun = str_repeat('b', 32);
+        $directory->writeHeartbeat('pool', 42, $time->now(), $oldRun);
+        $source = new SupervisorHeartbeatStopSource($directory, 'pool', 3_000, $time, $time, $oldRun);
+
+        self::assertNull($source->check(), 'the matching supervisor process is alive');
+        $directory->writeHeartbeat('pool', 43, $time->now(), $newRun);
+        $time->advance(1_000);
+
+        self::assertSame(StopReason::SUPERVISOR_LOST, $source->check(), 'a fresh heartbeat from a later run cannot adopt old children');
     }
 
     public function testTheWorkerPublishesItsStateAndAStopFileStopsIt(): void

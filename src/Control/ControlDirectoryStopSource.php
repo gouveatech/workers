@@ -18,6 +18,8 @@ use GouveaTech\Workers\WorkerId;
 final class ControlDirectoryStopSource implements StopSourceInterface
 {
     private ?int $lastCheck = null;
+    private readonly ?string $initialWorkerRequest;
+    private readonly ?string $initialGlobalRequest;
 
     public function __construct(
         private readonly ControlDirectory $directory,
@@ -30,6 +32,8 @@ final class ControlDirectoryStopSource implements StopSourceInterface
         if ($notBeforeMs < 0 || $intervalMilliseconds < 0 || $intervalMilliseconds > 60_000) {
             throw new \InvalidArgumentException('Control directory polling settings are invalid.');
         }
+        $this->initialWorkerRequest = $directory->stopRequestIdentity($workerId);
+        $this->initialGlobalRequest = $directory->stopRequestIdentity(null);
     }
 
     public function check(): ?StopReason
@@ -39,13 +43,21 @@ final class ControlDirectoryStopSource implements StopSourceInterface
             return null;
         }
         $this->lastCheck = $now;
-        foreach ([$this->workerId, null] as $target) {
-            $requestedAt = $this->directory->stopRequestedAt($target);
-            if ($requestedAt !== null && $requestedAt >= $this->notBeforeMs) {
-                return StopReason::STOP_REQUESTED;
-            }
+        if ($this->isFreshRequest($this->workerId, $this->initialWorkerRequest)
+            || $this->isFreshRequest(null, $this->initialGlobalRequest)) {
+            return StopReason::STOP_REQUESTED;
         }
 
         return null;
+    }
+
+    private function isFreshRequest(?string $target, ?string $initialIdentity): bool
+    {
+        $request = $this->directory->stopRequest($target);
+        if ($request === null || $request['requested_at_ms'] < $this->notBeforeMs) {
+            return false;
+        }
+
+        return $request['identity'] !== $initialIdentity;
     }
 }
