@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.0 — unreleased (candidate)
+## 0.1.0 — 2026-12-23
 
-Candidate under independent audit; not tagged or published.
+First stable release, after the independent audit GT-FRAMEWORK-043. Release notes: [docs/RELEASE-NOTES-v0.1.0.md](docs/RELEASE-NOTES-v0.1.0.md).
 
 - Audit hardening: a failed driver operation poisons that driver for the current delivery so handler-level renewal errors cannot be followed by another completion write.
 - Audit hardening: supervisor IDs use an OS lock, each run has a distinct heartbeat generation, and stop requests carry identities so old requests cannot be confused with new ones.

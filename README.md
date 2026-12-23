@@ -2,7 +2,11 @@
 
 `gouveatech/workers` runs the long-lived PHP processes that consume [`gouveatech/queues`](https://github.com/gouveatech/queues). It owns the process lifecycle: the consumption loop, queue selection, idle backoff, connection recovery, limits, graceful shutdown, signals, a local supervisor and console commands. Reservation, leases, retries and the dead letter stay in Queues, through its public contracts.
 
-Version `0.1.0` is a candidate under independent audit. It is not tagged or published yet.
+Version `0.1.0` is the first stable release, published after the independent audit GT-FRAMEWORK-043. Install it with:
+
+```text
+composer require gouveatech/workers:^0.1.0
+```
 
 ## Requirements
 

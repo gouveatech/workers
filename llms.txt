@@ -1,6 +1,6 @@
 # GouveaTech Workers
 
-> PHP 8.1–8.5 worker processes for gouveatech/queues 0.1.0: consumption loop, queue selection, idle backoff, connection recovery, limits, graceful shutdown, signals, local supervisor and console commands. Candidate 0.1.0 under independent audit; not published yet.
+> PHP 8.1–8.5 worker processes for gouveatech/queues 0.1.0: consumption loop, queue selection, idle backoff, connection recovery, limits, graceful shutdown, signals, local supervisor and console commands. Stable 0.1.0 (`composer require gouveatech/workers:^0.1.0`), released after independent audit GT-FRAMEWORK-043.
 
 - [README](README.md): installation, quick start, options, semantics, stopping, supervisor, commands, exit codes.
 - [Architecture](docs/ARCHITECTURE.md): the loop, recovery, selection, control directory, supervisor, signals, operations (systemd, Supervisor, Windows).
