@@ -1,0 +1,139 @@
+name: Workers CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: PHP ${{ matrix.php }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        php: ['8.1', '8.2', '8.3', '8.4', '8.5']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          # pcntl and posix exist only on POSIX; on Windows the worker uses the console control handler instead.
+          extensions: ${{ matrix.os == 'windows-latest' && 'mbstring, pdo_sqlite' || 'mbstring, pdo_sqlite, pcntl, posix' }}
+          coverage: none
+      - name: Show the signal support under test
+        run: php -r "echo 'pcntl=', var_export(extension_loaded('pcntl'), true), ' posix=', var_export(extension_loaded('posix'), true), ' windows_ctrl=', var_export(function_exists('sapi_windows_set_ctrl_handler'), true), PHP_EOL;"
+      - name: Install dependencies
+        run: composer install --prefer-dist --no-interaction --no-progress
+      - name: Run package quality checks (unit and real-process tests, PHPStan, lint, audit, example)
+        run: composer run check
+
+  persistent-services:
+    name: Real MySQL 8.4, PostgreSQL 17 and Redis 7.4
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: workers
+          MYSQL_USER: workers
+          MYSQL_PASSWORD: workers-test-password
+          MYSQL_ROOT_PASSWORD: root-test-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -proot-test-password"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: workers
+          POSTGRES_USER: workers
+          POSTGRES_PASSWORD: workers-test-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U workers -d workers"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      WORKERS_TEST_MYSQL_DSN: mysql:host=127.0.0.1;port=3306;dbname=workers;charset=utf8mb4
+      WORKERS_TEST_MYSQL_USER: workers
+      WORKERS_TEST_MYSQL_PASSWORD: workers-test-password
+      WORKERS_TEST_PGSQL_DSN: pgsql:host=127.0.0.1;port=5432;dbname=workers
+      WORKERS_TEST_PGSQL_USER: workers
+      WORKERS_TEST_PGSQL_PASSWORD: workers-test-password
+      WORKERS_TEST_REDIS_HOST: 127.0.0.1
+      WORKERS_TEST_REDIS_PORT: '6379'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mbstring, pdo_mysql, pdo_sqlite, pdo_pgsql, redis, pcntl, posix
+          coverage: none
+      - name: Install dependencies
+        run: composer install --prefer-dist --no-interaction --no-progress
+      - name: Run real-service integration tests (in process and multi-process)
+        run: composer run test:integration
+
+  consumer:
+    name: Clean Composer consumer on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mbstring, pdo_sqlite
+          coverage: none
+      - name: Install the committed archive in an empty project, standard and authoritative autoload
+        run: php scripts/consumer-check.php
+
+  code-audit:
+    name: Code Audit and Git metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Get the pinned Code Audit release
+        run: git clone --quiet --depth 1 --branch v1.1.0 https://github.com/gouveatech/gouveatech-code-audit.git "$RUNNER_TEMP/gtaudit"
+      - name: Scan the repository
+        run: python -X utf8 "$RUNNER_TEMP/gtaudit/gtaudit.py" scan . --fail-on low
+      - name: Audit the metadata of every commit
+        run: python -X utf8 "$RUNNER_TEMP/gtaudit/gtaudit.py" git-meta --range HEAD --config .gtaudit-policy.json --lang en

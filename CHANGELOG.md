@@ -1,0 +1,16 @@
+# Changelog
+
+## 0.1.0 — unreleased (candidate)
+
+Candidate under independent audit; not tagged or published.
+
+- Added `Worker` with continuous, single-job and drain modes over the public Queues 0.1.0 contracts, without reimplementing them.
+- Added queue selection by priority, round robin and smooth weighted round robin; idle exponential backoff with jitter; no busy polling.
+- Added connection recovery through explicit connection factories, bounded exponential backoff with jitter, uncertain-outcome tracking without retries, and lease-ownership accounting.
+- Added `LeaseHeartbeat` for cooperative lease renewal through `JobContext::renewLease()`.
+- Added job, lifetime, memory, idle and consecutive-failure limits with documented exit codes.
+- Added `StopToken` and stop sources; pcntl and Windows console signal handlers; a control directory for state, stop requests and supervisor heartbeat.
+- Added a local `Supervisor` with restart backoff, a restart limit, coordinated graceful stop and forced termination.
+- Added Core scope and tenant isolation guards, `ApplicationWorkerRunner`, PSR-3 and PSR-14 observers.
+- Added `workers:run`, `workers:once`, `workers:drain`, `workers:supervise`, `workers:stop` and `workers:status` console commands.
+- Added unit, real-process and real-service tests (SQLite, MySQL 8.4, PostgreSQL 17, Redis 7.4) on PHP 8.1–8.5, Ubuntu and Windows.

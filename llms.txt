@@ -1,0 +1,11 @@
+# GouveaTech Workers
+
+> PHP 8.1–8.5 worker processes for gouveatech/queues 0.1.0: consumption loop, queue selection, idle backoff, connection recovery, limits, graceful shutdown, signals, local supervisor and console commands. Candidate 0.1.0 under independent audit; not published yet.
+
+- [README](README.md): installation, quick start, options, semantics, stopping, supervisor, commands, exit codes.
+- [Architecture](docs/ARCHITECTURE.md): the loop, recovery, selection, control directory, supervisor, signals, operations (systemd, Supervisor, Windows).
+- [Threat model](docs/THREAT-MODEL.md): trust boundaries and mitigations.
+- [AI agent guidance](docs/ai/README.md): rules for changing and reviewing this package.
+- [Changelog](CHANGELOG.md) and [Security policy](SECURITY.md).
+
+Delivery is at least once, never exactly once. The worker never renews leases by itself: long handlers call `LeaseHeartbeat::beat()` (which uses `JobContext::renewLease()`). Uncertain acknowledgements are not retried. On Windows, graceful stop of a process without a console goes through the control directory (`workers:stop`).

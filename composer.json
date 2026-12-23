@@ -1,0 +1,80 @@
+{
+  "name": "gouveatech/workers",
+  "description": "Long-running PHP workers, supervision and graceful shutdown for GouveaTech Queues.",
+  "type": "library",
+  "license": "MIT",
+  "keywords": ["workers", "queue", "jobs", "supervisor", "graceful-shutdown", "framework"],
+  "homepage": "https://github.com/gouveatech/workers",
+  "authors": [
+    {
+      "name": "Angelo Gouvea",
+      "homepage": "https://github.com/gouveatech"
+    }
+  ],
+  "support": {
+    "issues": "https://github.com/gouveatech/workers/issues",
+    "source": "https://github.com/gouveatech/workers",
+    "security": "https://github.com/gouveatech/workers/security/policy"
+  },
+  "require": {
+    "php": ">=8.1 <8.6",
+    "gouveatech/core": "^0.1.0",
+    "gouveatech/queues": "^0.1.0"
+  },
+  "require-dev": {
+    "gouveatech/console": "^0.1.1",
+    "gouveatech/events": "^0.1.0",
+    "gouveatech/logging": "^0.1.0",
+    "gouveatech/multitenant": "^0.1.0",
+    "phpstan/phpstan": "^2.1",
+    "phpunit/phpunit": "^10.5",
+    "psr/event-dispatcher": "^1.0",
+    "psr/log": "^3.0"
+  },
+  "suggest": {
+    "ext-pcntl": "Graceful SIGTERM, SIGINT and SIGQUIT handling on Linux and other POSIX systems.",
+    "ext-pdo": "Required for PDO queue connections.",
+    "ext-redis": "Required for Redis queue connections.",
+    "gouveatech/console": "^0.1.1 for the workers:run, workers:once, workers:drain, workers:supervise, workers:stop and workers:status commands.",
+    "gouveatech/multitenant": "^0.1.0 for the tenant scope isolation guard.",
+    "psr/event-dispatcher": "^1.0 to publish worker and supervisor events through a PSR-14 dispatcher such as gouveatech/events.",
+    "psr/log": "^3.0 to log worker and supervisor events through a PSR-3 logger such as gouveatech/logging."
+  },
+  "autoload": {
+    "psr-4": {
+      "GouveaTech\\Workers\\": "src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "GouveaTech\\Workers\\Tests\\": "tests/"
+    }
+  },
+  "scripts": {
+    "validate-metadata": "composer validate --strict",
+    "lint": "php scripts/lint.php",
+    "test": "phpunit --configuration phpunit.xml.dist",
+    "test:integration": "phpunit --configuration phpunit.integration.xml.dist",
+    "analyse": "phpstan analyse --no-progress --memory-limit=1G",
+    "security-audit": "composer audit --locked",
+    "demo": "php examples/demo.php",
+    "check": [
+      "@validate-metadata",
+      "@lint",
+      "@test",
+      "@analyse",
+      "@security-audit",
+      "@demo"
+    ]
+  },
+  "config": {
+    "sort-packages": true,
+    "allow-plugins": {},
+    "platform-check": true,
+    "platform": {
+      "php": "8.1.0"
+    }
+  },
+  "minimum-stability": "stable",
+  "prefer-stable": true
+}
