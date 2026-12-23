@@ -24,7 +24,9 @@ final class SupervisorLock
         if (is_link($path)) {
             throw new ControlDirectoryException('The supervisor lock must not be a symbolic link.');
         }
-        $handle = @fopen($path, 'c+b');
+        // Child workers are started with proc_open(). Keep this descriptor close-on-exec so they cannot
+        // inherit the supervisor's flock and keep it alive after the supervisor itself dies.
+        $handle = @fopen($path, 'c+be');
         if (!is_resource($handle)) {
             throw new ControlDirectoryException('The supervisor lock file could not be opened.');
         }
