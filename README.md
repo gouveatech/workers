@@ -5,13 +5,13 @@
 Version `0.1.0` is the first stable release, published after the independent audit GT-FRAMEWORK-043. Install it with:
 
 ```text
-composer require gouveatech/workers:^0.1.0
+composer require gouveatech/workers:^0.2
 ```
 
 ## Requirements
 
 - PHP 8.1 through 8.5, on Linux, macOS or Windows.
-- `gouveatech/core:^0.1.0` and `gouveatech/queues:^0.1.0` (which brings `psr/container`).
+- `gouveatech/core:^0.1.0 || ^0.2.1` and `gouveatech/queues:^0.1.0 || ^0.2.1` (which brings `psr/container`).
 - Optional: `ext-pcntl` for POSIX signals; `gouveatech/console` for the `workers:*` commands; `gouveatech/logging` or any PSR-3 logger; any PSR-14 dispatcher such as `gouveatech/events`; `gouveatech/multitenant` for the tenant isolation guard.
 - The PDO extension of your database, or `ext-redis`, as Queues requires for its drivers.
 
@@ -190,4 +190,8 @@ Each job runs in its own Core JOB scope when you add Queues' `CoreExecutionMiddl
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Starting with `v0.2.0`, this package is source-available under the MIT License, Commons Clause 1.0 and
+GouveaTech Commercial Integration and Attribution Addendum 1.0. It permits free use, modification and
+integration into commercial software and SaaS, and restricts selling or hosting the package itself or a
+substantially equivalent derivative. Earlier releases (`v0.1.0`) remain under their original MIT terms. This is not an
+OSI-approved open source license. See [LICENSE](LICENSE).
